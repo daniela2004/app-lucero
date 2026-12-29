@@ -500,7 +500,7 @@
     // =========================================================================
     // 0. CONFIGURACIÓN PRINCIPAL (GEMINI API + GOOGLE SHEETS EN LA NUBE)
     // =========================================================================
-    const DEFAULT_GEMINI_API_KEY = 'AQ.Ab8RN6Lp9dcZ65T92i_Q6xSmqPywmz1HJvywCHmQu1dE_XYilA';
+    const DEFAULT_GEMINI_API_KEY = '';
 
     // Tu hoja de Google Sheets:
     // https://docs.google.com/spreadsheets/d/1-htDObmrik9_9MuonUtBGvVSzjPW2O5wqkiJjyEsHRs/edit
@@ -778,9 +778,14 @@
       tomorrow.setDate(now.getDate() + 1);
       const tomorrowISO = tomorrow.toISOString().split('T')[0];
 
-      const fragments = rawText
-        .split(/[,.;\n]+|\by\b(?=\s+(?:comprar|revisar|llamar|enviar|hacer|pagar|dejé|deje|recordar|el|la|mañana|también|tambien|tengo))/i)
-        .map(s => s.trim())
+      // Normalize spoken connectors so voice dictation without commas splits cleanly into separate items
+      const normalized = rawText
+        .replace(/\s+(?:también|tambien|además|ademas|aparte|por otro lado|y también|y tambien|y además|y ademas|y aparte|y luego|después|despues)\s+/gi, ' | ')
+        .replace(/\s+y\s+(?=(?:tengo|necesito|debo|hay que|quiero|voy a|me falta|comprar|revisar|llamar|enviar|mandar|hacer|pagar|pedir|agendar|confirmar|preparar|hablar|ver|checar|organizar|escribir|terminar|entregar|buscar|recoger|llevar|dejé|deje|guardé|guarde|recordar|el\s+(?:lunes|martes|miércoles|miercoles|jueves|viernes|sábado|sabado|domingo)|mañana|hoy|pasado))/gi, ' | ');
+
+      const fragments = normalized
+        .split(/[,.;\n|]+/)
+        .map(s => s.replace(/^(?:que\s+|y\s+)/i, '').trim())
         .filter(s => s.length > 2);
 
       const events = [];
@@ -868,7 +873,7 @@
 
       try {
         const systemInstruction = `Eres el asistente ejecutivo personal de Lucero. Hoy es ${currentContext}.
-Analiza su texto desordenado y clasifica cada idea en tres categorías:
+Analiza su texto desordenado (puede venir de dictado por voz sin signos de puntuación). Separa SIEMPRE cada junta, cada tarea y cada nota como elementos individuales distintos y clasifícalos en tres categorías:
 1. "events": citas, reuniones o compromisos con fecha/hora. Calcula la fecha exacta en formato YYYY-MM-DD tomando en cuenta que hoy es ${now.toISOString().split('T')[0]}. Si no dice hora exacta, sugiere "10:00" y "11:00".
 2. "tasks": tareas accionables o pendientes por hacer. Marca "urgent": true si suena prioritario.
 3. "notes": notas sueltas, ideas creativas o ubicaciones de objetos ("dejé las llaves en...").
@@ -1111,6 +1116,8 @@ Si encuentras el dato, díselo con claridad (incluyendo fecha, hora o lugar exac
     // =========================================================================
     let recognition = null;
     let isRecording = false;
+    let manualStop = false;
+    let accumulatedTranscript = '';
 
     function toggleVoiceRecording() {
       const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -1121,17 +1128,26 @@ Si encuentras el dato, díselo con claridad (incluyendo fecha, hora o lugar exac
       }
 
       if (isRecording && recognition) {
+        manualStop = true;
         recognition.stop();
         return;
       }
+
+      const inputEl = document.getElementById('braindump-input');
+      accumulatedTranscript = inputEl.value.trim();
+      manualStop = false;
+
+      startRecognitionSession();
+    }
+
+    function startRecognitionSession() {
+      const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+      const inputEl = document.getElementById('braindump-input');
 
       recognition = new SpeechRecognition();
       recognition.lang = 'es-MX';
       recognition.continuous = true;
       recognition.interimResults = true;
-
-      const inputEl = document.getElementById('braindump-input');
-      const initialText = inputEl.value.trim();
 
       recognition.onstart = () => {
         isRecording = true;
@@ -1140,21 +1156,31 @@ Si encuentras el dato, díselo con claridad (incluyendo fecha, hora o lugar exac
 
       recognition.onresult = (event) => {
         let interim = '';
-        let finalTranscript = '';
+        let newFinals = '';
         for (let i = event.resultIndex; i < event.results.length; i++) {
           const transcript = event.results[i][0].transcript;
           if (event.results[i].isFinal) {
-            finalTranscript += transcript + ' ';
+            newFinals += transcript.trim() + ' ';
           } else {
             interim += transcript;
           }
         }
-        const prefix = initialText ? initialText + ' ' : '';
-        inputEl.value = (prefix + finalTranscript + interim).trim();
-        document.getElementById('clear-input-btn').classList.remove('hidden');
+        if (newFinals.trim()) {
+          accumulatedTranscript = (accumulatedTranscript ? accumulatedTranscript + ' ' : '') + newFinals.trim();
+        }
+        const combined = (accumulatedTranscript + (interim ? ' ' + interim.trim() : '')).trim();
+        inputEl.value = combined;
+        if (combined) {
+          document.getElementById('clear-input-btn').classList.remove('hidden');
+        }
       };
 
       recognition.onerror = (event) => {
+        if (event.error === 'no-speech') {
+          // Ignore silence timeout; onend will restart seamlessly if not manually stopped
+          return;
+        }
+        manualStop = true;
         isRecording = false;
         updateVoiceUI(false);
         if (event.error === 'not-allowed') {
@@ -1163,6 +1189,15 @@ Si encuentras el dato, díselo con claridad (incluyendo fecha, hora o lugar exac
       };
 
       recognition.onend = () => {
+        if (!manualStop) {
+          // Auto-restart after pause without erasing previous text
+          try {
+            startRecognitionSession();
+            return;
+          } catch (e) {
+            // Fall through to stop
+          }
+        }
         isRecording = false;
         updateVoiceUI(false);
       };
